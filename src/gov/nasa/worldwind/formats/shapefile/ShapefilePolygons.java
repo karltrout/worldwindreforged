@@ -496,14 +496,17 @@ public class ShapefilePolygons extends ShapefileRenderable implements OrderedRen
         int vertexStride;          // always 2
         Vec4 vertexOffset;         // the coordinate offset applied to vertices
 
-        // Per-polygon data (one entry per record that produced geometry)
+        // Per-polygon data (one entry per outer ring; a record may have many)
         int[] ringIndices;         // merged ring index lists for all polygons, packed
         int[] ringOffsets;         // per-polygon start offset into ringIndices
         int[] ringCounts;          // per-polygon vertex count in merged ring
-        int[] recordOrdinals;      // record ordinal per polygon
-        int[][] vertexRanges;      // per-polygon [startVertex, vertexCount] in the shared buffer
-        int[][] outlineIndices;    // pre-computed GL_LINES outline indices per polygon
+        int[] polygonRecordSlots;  // per-polygon index into the per-record arrays below
         int numPolygons;
+
+        // Per-record data (one entry per record that produced geometry)
+        int[] recordOrdinals;      // record ordinal
+        int[][] vertexRanges;      // [startVertex, vertexCount] in the shared buffer
+        int[][] outlineIndices;    // pre-computed GL_LINES outline indices
     }
 
     static
@@ -1218,9 +1221,13 @@ public class ShapefilePolygons extends ShapefileRenderable implements OrderedRen
     }
 
     /**
-     * Ear-clipping tessellation path. Collects polygon contours, merges holes via bridge edges,
-     * and triangulates using CPU ear-clipping (results available immediately) or prepares data
-     * for GPU compute dispatch on the render thread.
+     * Ear-clipping tessellation path. Splits each record's boundaries into polygons (outer ring + the holes it
+     * contains), merges holes via bridge edges, and triangulates each polygon using CPU ear-clipping (results
+     * available immediately) or prepares data for GPU compute dispatch on the render thread.
+     * <p>
+     * A shapefile Polygon record may contain any number of outer rings (e.g. a state and its islands), each with any
+     * number of holes. Per the ESRI spec outer rings wind clockwise and holes counter-clockwise; see
+     * {@link #groupContours(float[], int[], int[])}.
      *
      * @return true if tessellation succeeded (or GPU data was prepared), false to fall back to GLU
      */
@@ -1241,92 +1248,96 @@ public class ShapefilePolygons extends ShapefileRenderable implements OrderedRen
         }
 
         // Phase 1: Collect all polygon vertices and contour info
-        // Accumulate vertices into a growable float list (lon+offset, lat+offset pairs)
-        ArrayList<Float> vertexList = new ArrayList<>(1024);
+        // Accumulate vertices into a growable float array (lon-offset, lat-offset pairs)
+        FloatList vertexList = new FloatList(4096);
 
-        // Per-record data
+        // Per-record data (indexed by record slot)
         ArrayList<Integer> recOrdinals = new ArrayList<>();
         ArrayList<int[]> recVertexRanges = new ArrayList<>(); // [startVertex, count]
-        ArrayList<int[]> recRingIndices = new ArrayList<>();   // merged ring indices
         ArrayList<int[]> recOutlineIndices = new ArrayList<>(); // outline indices
+
+        // Per-polygon data (one record may produce many polygons)
+        ArrayList<int[]> polyRings = new ArrayList<>();      // merged ring indices
+        ArrayList<Integer> polyRecordSlot = new ArrayList<>(); // owning record slot
 
         for (Record record : records)
         {
             int recordVertStart = vertexList.size() / 2;
+            int boundaryCount = record.getBoundaryCount();
+            int[] contourStarts = new int[boundaryCount];
+            int[] contourCounts = new int[boundaryCount];
 
-            // Collect vertices for each boundary (outer ring + holes)
-            ArrayList<Integer> contourStarts = new ArrayList<>();
-            ArrayList<Integer> contourCounts = new ArrayList<>();
-
-            for (int b = 0; b < record.getBoundaryCount(); b++)
+            for (int b = 0; b < boundaryCount; b++)
             {
-                int contourStart = vertexList.size() / 2;
-                contourStarts.add(contourStart);
-
-                this.collectBoundaryVertices(record, b, minEffectiveArea, vertexList,
-                    xOffset, yOffset);
-
-                int contourEnd = vertexList.size() / 2;
-                contourCounts.add(contourEnd - contourStart);
+                contourStarts[b] = vertexList.size() / 2;
+                this.collectBoundaryVertices(record, b, minEffectiveArea, vertexList, xOffset, yOffset);
+                contourCounts[b] = vertexList.size() / 2 - contourStarts[b];
             }
 
             int totalVerts = vertexList.size() / 2 - recordVertStart;
             if (totalVerts < 3)
                 continue;
 
-            // Convert to flat float array for bridge/triangulation
-            float[] allVerts = toFloatArray(vertexList);
+            // Split into polygons; also normalizes winding (outer CCW, holes CW) as bridgeHoles requires.
+            float[] allVerts = vertexList.array(); // backing array; only indices < size() are read
+            List<int[]> groups = groupContours(allVerts, contourStarts, contourCounts);
 
-            // Bridge holes into outer ring
-            int outerStart = contourStarts.get(0);
-            int outerCount = contourCounts.get(0);
-            int[] holeStarts = null;
-            int[] holeCounts = null;
-
-            if (contourStarts.size() > 1)
+            int slot = recOrdinals.size();
+            int polysAdded = 0;
+            for (int[] group : groups)
             {
-                holeStarts = new int[contourStarts.size() - 1];
-                holeCounts = new int[contourStarts.size() - 1];
-                for (int h = 1; h < contourStarts.size(); h++)
+                int outer = group[0];
+                int[] holeStarts = null;
+                int[] holeCounts = null;
+                if (group.length > 1)
                 {
-                    holeStarts[h - 1] = contourStarts.get(h);
-                    holeCounts[h - 1] = contourCounts.get(h);
+                    holeStarts = new int[group.length - 1];
+                    holeCounts = new int[group.length - 1];
+                    for (int h = 1; h < group.length; h++)
+                    {
+                        holeStarts[h - 1] = contourStarts[group[h]];
+                        holeCounts[h - 1] = contourCounts[group[h]];
+                    }
                 }
+
+                int[] mergedRing;
+                try
+                {
+                    mergedRing = GpuTriangulator.bridgeHoles(allVerts, contourStarts[outer], contourCounts[outer],
+                        holeStarts, holeCounts);
+                }
+                catch (Exception e)
+                {
+                    return false; // bridge failed, fall back to GLU
+                }
+
+                if (mergedRing == null || mergedRing.length < 3)
+                    continue;
+
+                polyRings.add(mergedRing);
+                polyRecordSlot.add(slot);
+                polysAdded++;
             }
 
-            int[] mergedRing;
-            try
-            {
-                mergedRing = GpuTriangulator.bridgeHoles(allVerts, outerStart, outerCount,
-                    holeStarts, holeCounts);
-            }
-            catch (Exception e)
-            {
-                return false; // bridge failed, fall back to GLU
-            }
-
-            if (mergedRing.length < 3)
+            if (polysAdded == 0)
                 continue;
 
             // Compute outline indices from original contours
             ArrayList<Integer> outlineList = new ArrayList<>();
-            for (int b = 0; b < contourStarts.size(); b++)
+            for (int b = 0; b < boundaryCount; b++)
             {
-                int cs = contourStarts.get(b);
-                int cc = contourCounts.get(b);
-                if (cc < 2) continue;
-                int[] ol = GpuTriangulator.generateOutlineIndices(cs, cc);
+                if (contourCounts[b] < 2) continue;
+                int[] ol = GpuTriangulator.generateOutlineIndices(contourStarts[b], contourCounts[b]);
                 for (int idx : ol)
                     outlineList.add(idx);
             }
 
-            recOrdinals.add(record.ordinal);
-            recVertexRanges.add(new int[]{recordVertStart, totalVerts});
-            recRingIndices.add(mergedRing); // store merged ring for GPU/CPU triangulation below
-
             int[] outlineArr = new int[outlineList.size()];
             for (int i = 0; i < outlineArr.length; i++)
                 outlineArr[i] = outlineList.get(i);
+
+            recOrdinals.add(record.ordinal);
+            recVertexRanges.add(new int[]{recordVertStart, totalVerts});
             recOutlineIndices.add(outlineArr);
         }
 
@@ -1334,15 +1345,13 @@ public class ShapefilePolygons extends ShapefileRenderable implements OrderedRen
             return true; // no geometry, but not a failure
 
         // Phase 2: Build final vertex buffer
-        float[] allVertices = toFloatArray(vertexList);
+        float[] allVertices = vertexList.toArray();
         int totalVertexCount = allVertices.length / 2;
 
-        FloatBuffer vertBuf = Buffers.newDirectFloatBuffer(allVertices.length);
-        vertBuf.put(allVertices).rewind();
-        geom.vertices = vertBuf;
-        geom.vertexStride = 2;
-        geom.vertexCount = totalVertexCount;
-        geom.vertexOffset = new Vec4(xOffset, yOffset, 0);
+        int[] ordinals = recOrdinals.stream().mapToInt(x -> x).toArray();
+        int[][] vertexRanges = recVertexRanges.toArray(new int[0][]);
+        int[][] outlineIndices = recOutlineIndices.toArray(new int[0][]);
+        int[] polySlots = polyRecordSlot.stream().mapToInt(x -> x).toArray();
 
         // GPU fast path: pack merged ring data for dispatch on the render thread.
         // The render thread will call dispatchGpuTriangulation() to run the compute shader
@@ -1353,57 +1362,255 @@ public class ShapefilePolygons extends ShapefileRenderable implements OrderedRen
             pending.vertices = allVertices;
             pending.vertexCount = totalVertexCount;
             pending.vertexStride = 2;
-            pending.vertexOffset = geom.vertexOffset;
-            pending.numPolygons = recOrdinals.size();
-            pending.recordOrdinals = recOrdinals.stream().mapToInt(x -> x).toArray();
-            pending.vertexRanges = recVertexRanges.toArray(new int[0][]);
-            pending.outlineIndices = recOutlineIndices.toArray(new int[0][]);
+            pending.vertexOffset = new Vec4(xOffset, yOffset, 0);
+            pending.numPolygons = polyRings.size();
+            pending.polygonRecordSlots = polySlots;
+            pending.recordOrdinals = ordinals;
+            pending.vertexRanges = vertexRanges;
+            pending.outlineIndices = outlineIndices;
 
             // Pack all polygon ring indices into a single flat array
             int totalRingInts = 0;
-            for (int[] ring : recRingIndices)
+            for (int[] ring : polyRings)
                 totalRingInts += ring.length;
             pending.ringIndices = new int[totalRingInts];
-            pending.ringOffsets = new int[recRingIndices.size()];
-            pending.ringCounts  = new int[recRingIndices.size()];
+            pending.ringOffsets = new int[polyRings.size()];
+            pending.ringCounts  = new int[polyRings.size()];
             int ringOff = 0;
-            for (int i = 0; i < recRingIndices.size(); i++)
+            for (int i = 0; i < polyRings.size(); i++)
             {
-                int[] ring = recRingIndices.get(i);
+                int[] ring = polyRings.get(i);
                 pending.ringOffsets[i] = ringOff;
                 pending.ringCounts[i]  = ring.length;
                 System.arraycopy(ring, 0, pending.ringIndices, ringOff, ring.length);
                 ringOff += ring.length;
             }
 
+            this.setGeometryVertices(geom, allVertices, xOffset, yOffset);
             geom.gpuPendingData = pending;
             return true;
         }
 
         // CPU path: triangulate immediately on the background thread
-        for (int i = 0; i < recOrdinals.size(); i++)
+        int[][] polyTris = new int[polyRings.size()][];
+        for (int i = 0; i < polyRings.size(); i++)
         {
-            int[] triIndices;
             try
             {
-                triIndices = GpuTriangulator.triangulateCPU(allVertices, recRingIndices.get(i));
+                polyTris[i] = GpuTriangulator.triangulateCPU(allVertices, polyRings.get(i));
             }
             catch (Exception e)
             {
                 return false; // triangulation failed, fall back to GLU
             }
-            if (triIndices.length == 0)
-                continue;
-
-            RecordIndices ri = new RecordIndices(recOrdinals.get(i));
-            ri.vertexRange.location = recVertexRanges.get(i)[0];
-            ri.vertexRange.length = recVertexRanges.get(i)[1];
-            ri.interiorIndices = IntBuffer.wrap(triIndices);
-            ri.outlineIndices = IntBuffer.wrap(recOutlineIndices.get(i));
-            geom.recordIndices.add(ri);
         }
 
+        this.setGeometryVertices(geom, allVertices, xOffset, yOffset);
+        addRecordIndices(geom, ordinals, vertexRanges, outlineIndices, polySlots, polyTris);
         return true;
+    }
+
+    protected void setGeometryVertices(ShapefileGeometry geom, float[] vertices, double xOffset, double yOffset)
+    {
+        FloatBuffer vertBuf = Buffers.newDirectFloatBuffer(vertices.length);
+        vertBuf.put(vertices).rewind();
+        geom.vertices = vertBuf;
+        geom.vertexStride = 2;
+        geom.vertexCount = vertices.length / 2;
+        geom.vertexOffset = new Vec4(xOffset, yOffset, 0);
+    }
+
+    /**
+     * Concatenates per-polygon triangle indices into one {@link RecordIndices} per record. Records whose polygons
+     * produced no triangles are omitted, matching the GLU path.
+     */
+    protected static void addRecordIndices(ShapefileGeometry geom, int[] recordOrdinals, int[][] vertexRanges,
+                                           int[][] outlineIndices, int[] polygonRecordSlots, int[][] polygonTris)
+    {
+        int numRecords = recordOrdinals.length;
+        int[] sizes = new int[numRecords];
+        for (int p = 0; p < polygonTris.length; p++)
+        {
+            if (polygonTris[p] != null)
+                sizes[polygonRecordSlots[p]] += polygonTris[p].length;
+        }
+
+        int[][] merged = new int[numRecords][];
+        int[] fill = new int[numRecords];
+        for (int p = 0; p < polygonTris.length; p++)
+        {
+            int[] tris = polygonTris[p];
+            if (tris == null || tris.length == 0)
+                continue;
+            int s = polygonRecordSlots[p];
+            if (merged[s] == null)
+                merged[s] = new int[sizes[s]];
+            System.arraycopy(tris, 0, merged[s], fill[s], tris.length);
+            fill[s] += tris.length;
+        }
+
+        for (int s = 0; s < numRecords; s++)
+        {
+            if (merged[s] == null)
+                continue;
+            RecordIndices ri = new RecordIndices(recordOrdinals[s]);
+            ri.vertexRange.location = vertexRanges[s][0];
+            ri.vertexRange.length = vertexRanges[s][1];
+            ri.interiorIndices = IntBuffer.wrap(merged[s]);
+            ri.outlineIndices = IntBuffer.wrap(outlineIndices[s]);
+            geom.recordIndices.add(ri);
+        }
+    }
+
+    /**
+     * Groups a record's contours into polygons, each an outer ring followed by the holes it contains, and normalizes
+     * winding in place so outer rings are counter-clockwise and holes clockwise (the contract of
+     * {@link GpuTriangulator#bridgeHoles}).
+     * <p>
+     * Per the ESRI shapefile spec, outer rings wind clockwise and holes counter-clockwise. If a record has no clockwise
+     * ring at all, it was written with the opposite convention and every ring is treated as an outer ring. Each hole
+     * is assigned to the smallest outer ring containing it, or to the nearest preceding outer ring if none contains
+     * it.
+     *
+     * @return list of contour index groups; element 0 of each group is the outer contour
+     */
+    protected static List<int[]> groupContours(float[] v, int[] starts, int[] counts)
+    {
+        int n = starts.length;
+        double[] area = new double[n];
+        boolean anyClockwise = false;
+        for (int i = 0; i < n; i++)
+        {
+            if (counts[i] < 3)
+                continue;
+            area[i] = signedArea(v, starts[i], counts[i]);
+            if (area[i] < 0)
+                anyClockwise = true;
+        }
+
+        // Classify and normalize winding. Index of each outer contour -> its group.
+        ArrayList<ArrayList<Integer>> groups = new ArrayList<>();
+        int[] outerGroup = new int[n];
+        Arrays.fill(outerGroup, -1);
+        ArrayList<Integer> holes = new ArrayList<>();
+        for (int i = 0; i < n; i++)
+        {
+            if (counts[i] < 3 || area[i] == 0)
+                continue;
+            boolean isOuter = !anyClockwise || area[i] < 0;
+            if (isOuter)
+            {
+                if (area[i] < 0)
+                    reverseContour(v, starts[i], counts[i]); // -> CCW
+                outerGroup[i] = groups.size();
+                ArrayList<Integer> g = new ArrayList<>();
+                g.add(i);
+                groups.add(g);
+            }
+            else
+            {
+                reverseContour(v, starts[i], counts[i]); // CCW hole -> CW
+                holes.add(i);
+            }
+        }
+
+        if (!holes.isEmpty() && !groups.isEmpty())
+        {
+            // Bounding boxes of outer rings: [minX, minY, maxX, maxY]
+            float[][] bbox = new float[n][];
+            for (int i = 0; i < n; i++)
+            {
+                if (outerGroup[i] >= 0)
+                    bbox[i] = contourBounds(v, starts[i], counts[i]);
+            }
+
+            for (int h : holes)
+            {
+                float hx = v[starts[h] * 2];
+                float hy = v[starts[h] * 2 + 1];
+                int best = -1;
+                double bestArea = Double.MAX_VALUE;
+                int preceding = -1;
+                for (int i = 0; i < n; i++)
+                {
+                    if (outerGroup[i] < 0)
+                        continue;
+                    if (i < h)
+                        preceding = i;
+                    float[] b = bbox[i];
+                    if (hx < b[0] || hy < b[1] || hx > b[2] || hy > b[3])
+                        continue;
+                    double a = Math.abs(area[i]);
+                    if (a < bestArea && pointInContour(v, starts[i], counts[i], hx, hy))
+                    {
+                        best = i;
+                        bestArea = a;
+                    }
+                }
+                if (best < 0)
+                    best = preceding;
+                if (best >= 0)
+                    groups.get(outerGroup[best]).add(h);
+            }
+        }
+
+        ArrayList<int[]> result = new ArrayList<>(groups.size());
+        for (ArrayList<Integer> g : groups)
+            result.add(g.stream().mapToInt(x -> x).toArray());
+        return result;
+    }
+
+    private static double signedArea(float[] v, int start, int count)
+    {
+        double a = 0;
+        for (int i = 0; i < count; i++)
+        {
+            int p = (start + i) * 2;
+            int q = (start + (i + 1) % count) * 2;
+            a += (double) v[p] * v[q + 1] - (double) v[q] * v[p + 1];
+        }
+        return a / 2;
+    }
+
+    private static void reverseContour(float[] v, int start, int count)
+    {
+        for (int i = 0, j = count - 1; i < j; i++, j--)
+        {
+            int p = (start + i) * 2, q = (start + j) * 2;
+            float tx = v[p], ty = v[p + 1];
+            v[p] = v[q];
+            v[p + 1] = v[q + 1];
+            v[q] = tx;
+            v[q + 1] = ty;
+        }
+    }
+
+    private static float[] contourBounds(float[] v, int start, int count)
+    {
+        float minX = Float.MAX_VALUE, minY = Float.MAX_VALUE, maxX = -Float.MAX_VALUE, maxY = -Float.MAX_VALUE;
+        for (int i = 0; i < count; i++)
+        {
+            float x = v[(start + i) * 2], y = v[(start + i) * 2 + 1];
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+            if (y < minY) minY = y;
+            if (y > maxY) maxY = y;
+        }
+        return new float[]{minX, minY, maxX, maxY};
+    }
+
+    /** Even-odd point-in-polygon test against a single contour. */
+    private static boolean pointInContour(float[] v, int start, int count, float px, float py)
+    {
+        boolean inside = false;
+        for (int i = 0, j = count - 1; i < count; j = i++)
+        {
+            float xi = v[(start + i) * 2], yi = v[(start + i) * 2 + 1];
+            float xj = v[(start + j) * 2], yj = v[(start + j) * 2 + 1];
+            if ((yi > py) != (yj > py) && px < (xj - xi) * (py - yi) / (yj - yi) + xi)
+                inside = !inside;
+        }
+        return inside;
     }
 
     /**
@@ -1419,7 +1626,7 @@ public class ShapefilePolygons extends ShapefileRenderable implements OrderedRen
         if (pending == null)
             return;
 
-        boolean gpuSuccess = false;
+        int[][] polyTris = null;
 
         if (dc.getGL().isGL4())
         {
@@ -1429,65 +1636,41 @@ public class ShapefilePolygons extends ShapefileRenderable implements OrderedRen
 
             if (tri.isAvailable())
             {
-                int[][] results = tri.triangulateBatch(gl4,
+                polyTris = tri.triangulateBatch(gl4,
                     pending.vertices, pending.vertexCount,
                     pending.ringIndices, pending.ringOffsets, pending.ringCounts,
                     pending.numPolygons);
-
-                if (results != null)
-                {
-                    for (int i = 0; i < pending.numPolygons; i++)
-                    {
-                        if (results[i] == null || results[i].length == 0)
-                            continue;
-                        RecordIndices ri = new RecordIndices(pending.recordOrdinals[i]);
-                        ri.vertexRange.location = pending.vertexRanges[i][0];
-                        ri.vertexRange.length   = pending.vertexRanges[i][1];
-                        ri.interiorIndices = IntBuffer.wrap(results[i]);
-                        ri.outlineIndices  = IntBuffer.wrap(pending.outlineIndices[i]);
-                        geom.recordIndices.add(ri);
-                    }
-                    gpuSuccess = true;
-                }
             }
         }
 
-        if (!gpuSuccess)
+        if (polyTris == null)
         {
             // CPU fallback: triangulate each polygon from the pending ring data
+            polyTris = new int[pending.numPolygons][];
             for (int i = 0; i < pending.numPolygons; i++)
             {
                 int start = pending.ringOffsets[i];
                 int count = pending.ringCounts[i];
                 int[] ring = Arrays.copyOfRange(pending.ringIndices, start, start + count);
-
-                int[] triIndices;
                 try
                 {
-                    triIndices = GpuTriangulator.triangulateCPU(pending.vertices, ring);
+                    polyTris[i] = GpuTriangulator.triangulateCPU(pending.vertices, ring);
                 }
                 catch (Exception e)
                 {
-                    continue;
+                    polyTris[i] = null;
                 }
-                if (triIndices.length == 0)
-                    continue;
-
-                RecordIndices ri = new RecordIndices(pending.recordOrdinals[i]);
-                ri.vertexRange.location = pending.vertexRanges[i][0];
-                ri.vertexRange.length   = pending.vertexRanges[i][1];
-                ri.interiorIndices = IntBuffer.wrap(triIndices);
-                ri.outlineIndices  = IntBuffer.wrap(pending.outlineIndices[i]);
-                geom.recordIndices.add(ri);
             }
         }
 
+        addRecordIndices(geom, pending.recordOrdinals, pending.vertexRanges, pending.outlineIndices,
+            pending.polygonRecordSlots, polyTris);
         geom.gpuPendingData = null;
     }
 
     /** Collects filtered boundary vertices into the vertex list, applying coordinate offset. */
     protected void collectBoundaryVertices(Record record, int boundaryIndex, double minEffectiveArea,
-                                            ArrayList<Float> vertexList, double xOffset, double yOffset)
+                                            FloatList vertexList, double xOffset, double yOffset)
     {
         // Note: antimeridian-crossing boundaries are handled by the GLU fallback path.
         // This method is only called for non-crossing boundaries.
@@ -1500,17 +1683,44 @@ public class ShapefilePolygons extends ShapefileRenderable implements OrderedRen
             if (boundaryEffectiveArea[j] < minEffectiveArea)
                 continue;
             boundaryCoords.get(j, coord); // lon, lat
-            vertexList.add((float) (coord[0] - xOffset)); // x = lon - offset
-            vertexList.add((float) (coord[1] - yOffset)); // y = lat - offset
+            vertexList.add((float) (coord[0] - xOffset), (float) (coord[1] - yOffset));
         }
     }
 
-    private static float[] toFloatArray(ArrayList<Float> list)
+    /** Minimal growable primitive float array, avoiding ArrayList&lt;Float&gt; boxing and repeated full copies. */
+    protected static class FloatList
     {
-        float[] arr = new float[list.size()];
-        for (int i = 0; i < arr.length; i++)
-            arr[i] = list.get(i);
-        return arr;
+        private float[] data;
+        private int size;
+
+        public FloatList(int initialCapacity)
+        {
+            this.data = new float[Math.max(2, initialCapacity)];
+        }
+
+        public void add(float x, float y)
+        {
+            if (this.size + 2 > this.data.length)
+                this.data = Arrays.copyOf(this.data, Math.max(this.size + 2, this.data.length * 2));
+            this.data[this.size++] = x;
+            this.data[this.size++] = y;
+        }
+
+        public int size()
+        {
+            return this.size;
+        }
+
+        /** The live backing array; valid entries are [0, size()). */
+        public float[] array()
+        {
+            return this.data;
+        }
+
+        public float[] toArray()
+        {
+            return Arrays.copyOf(this.data, this.size);
+        }
     }
 
     /** GLU tessellation fallback — original code path. */
