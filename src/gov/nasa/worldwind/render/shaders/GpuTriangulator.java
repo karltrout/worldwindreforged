@@ -98,13 +98,19 @@ public class GpuTriangulator
         "    int rStart = descs[pid].x;\n" +   // offset into ringIdx
         "    int n      = descs[pid].y;\n" +   // vertex count in merged ring
         "    int tStart = descs[pid].z;\n" +   // offset into triOut (in ints)
+        "    int sBase  = descs[pid].w;\n" +   // offset into scratch (in ints), 3*n ints reserved
         "\n" +
-        "    if (n < 3) return;\n" +
+        "    // Oversized polygons are triangulated on the CPU by the host; never touch scratch.\n" +
+        "    if (n < 3 || n > u_maxVerts) return;\n" +
         "\n" +
-        "    int sBase = int(pid) * u_maxVerts;\n" +
+        "    // Pre-fill this polygon's output with degenerate triangles so that an early exit\n" +
+        "    // (no ear found / safety limit) never leaves stale indices from a previous dispatch.\n" +
+        "    int degenerate = ringIdx[rStart];\n" +
+        "    for (int k = 0; k < (n - 2) * 3; k++) triOut[tStart + k] = degenerate;\n" +
+        "\n" +
         "    int pOff  = sBase;\n" +                       // prev[i]
-        "    int nOff  = sBase + u_maxVerts;\n" +           // next[i]
-        "    int fOff  = sBase + 2 * u_maxVerts;\n" +       // flags[i]
+        "    int nOff  = sBase + n;\n" +                   // next[i]
+        "    int fOff  = sBase + 2 * n;\n" +               // flags[i]
         "\n" +
         "    // Signed-area winding detection\n" +
         "    float area = 0.0;\n" +
@@ -320,13 +326,19 @@ public class GpuTriangulator
         if (!this.available || numPolygons == 0)
             return null;
 
-        // Compute output sizes
+        // Compute output sizes and per-polygon scratch offsets. Each polygon gets its own
+        // 3*n-int scratch slice (prev, next, flags) so concurrent work groups never overlap.
         int totalTris = 0;
+        long totalScratch = 0;
         int[] triOffsets = new int[numPolygons];
+        int[] scratchOffsets = new int[numPolygons];
         for (int i = 0; i < numPolygons; i++)
         {
             triOffsets[i] = totalTris * 3;
             totalTris += Math.max(0, ringCounts[i] - 2);
+            scratchOffsets[i] = (int) totalScratch;
+            if (ringCounts[i] <= MAX_POLYGON_VERTICES)
+                totalScratch += 3L * ringCounts[i];
         }
 
         int totalRingInts = 0;
@@ -340,7 +352,7 @@ public class GpuTriangulator
         ensureSSBO(gl4, 1, totalRingInts * Integer.BYTES);
         ensureSSBO(gl4, 2, numPolygons * 4 * Integer.BYTES);
         ensureSSBO(gl4, 3, Math.max(1, totalTris * 3) * Integer.BYTES);
-        ensureSSBO(gl4, 4, (long) numPolygons * MAX_POLYGON_VERTICES * 3 * Integer.BYTES);
+        ensureSSBO(gl4, 4, Math.max(1, totalScratch) * Integer.BYTES);
 
         // Upload vertices
         FloatBuffer vBuf = Buffers.newDirectFloatBuffer(vertexCount * 2);
@@ -361,7 +373,7 @@ public class GpuTriangulator
             dBuf.put(ringOffsets[i]);   // offset into ringIdx
             dBuf.put(ringCounts[i]);    // vertex count in merged ring
             dBuf.put(triOffsets[i]);    // offset into triOut (in ints)
-            dBuf.put(0);                // padding
+            dBuf.put(scratchOffsets[i]); // offset into scratch (in ints)
         }
         dBuf.rewind();
         gl4.glBindBuffer(GL3ES3.GL_SHADER_STORAGE_BUFFER, this.descSSBO);
@@ -389,6 +401,13 @@ public class GpuTriangulator
         int[][] output = new int[numPolygons][];
         for (int i = 0; i < numPolygons; i++)
         {
+            if (ringCounts[i] > MAX_POLYGON_VERTICES)
+            {
+                // The shader skips polygons larger than its limit; triangulate them here.
+                int[] ring = Arrays.copyOfRange(ringIndices, ringOffsets[i], ringOffsets[i] + ringCounts[i]);
+                output[i] = triangulateCPU(vertices, ring);
+                continue;
+            }
             int count = Math.max(0, ringCounts[i] - 2) * 3;
             output[i] = new int[count];
             result.position(triOffsets[i]);
