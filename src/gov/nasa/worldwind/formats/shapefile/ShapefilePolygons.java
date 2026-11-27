@@ -546,6 +546,10 @@ public class ShapefilePolygons extends ShapefileRenderable implements OrderedRen
     protected Vec4 lastAssemblyEyePoint;
     protected double lastAssemblyEyeDistance = -1;
     protected long lastAssemblyRecordStateID = -1;
+    // True when the last assembly had to request geometry for at least one tile (or substituted an ancestor's
+    // geometry). Such a tile set is provisional and must be reassembled until every tile has its own geometry,
+    // otherwise geometry that arrives while the view is still never gets drawn.
+    protected boolean lastAssemblyIncomplete;
     protected static final double EYE_DISTANCE_THRESHOLD = 0.05; // 5% change triggers reassembly
     protected double[] matrixArray = new double[16];
     protected double[] baseMatrixArray = new double[16]; // cached SurfaceTileDrawContext modelview (same for all tiles in FBO)
@@ -798,6 +802,7 @@ public class ShapefilePolygons extends ShapefileRenderable implements OrderedRen
         {
             // Save render tiles — pick assembleTiles() overwrites currentTiles with pick-frustum tiles
             ArrayList<ShapefileTile> savedRenderTiles = new ArrayList<>(this.currentTiles);
+            boolean savedIncomplete = this.lastAssemblyIncomplete;
             try
             {
                 // Setup the draw context state and GL state for creating pick tiles.
@@ -820,6 +825,7 @@ public class ShapefilePolygons extends ShapefileRenderable implements OrderedRen
             // Restore render tiles so hysteresis check on next frame sees the correct tile set
             this.currentTiles.clear();
             this.currentTiles.addAll(savedRenderTiles);
+            this.lastAssemblyIncomplete = savedIncomplete;
         }
 
         // Send requests for tile geometry.
@@ -907,8 +913,10 @@ public class ShapefilePolygons extends ShapefileRenderable implements OrderedRen
      */
     protected boolean mustReassembleTiles(DrawContext dc)
     {
-        // Always reassemble if no previous assembly, or if record attributes changed
-        if (this.currentTiles.isEmpty() || this.lastAssemblyRecordStateID != this.recordStateID)
+        // Always reassemble if no previous assembly, if record attributes changed, or if the previous assembly was
+        // still waiting on tile geometry (newly tessellated tiles are only picked up during assembly)
+        if (this.currentTiles.isEmpty() || this.lastAssemblyIncomplete
+            || this.lastAssemblyRecordStateID != this.recordStateID)
             return true;
 
         Vec4 eyePoint = dc.getView().getEyePoint();
@@ -937,6 +945,7 @@ public class ShapefilePolygons extends ShapefileRenderable implements OrderedRen
     protected void assembleTiles(DrawContext dc)
     {
         this.currentTiles.clear();
+        this.lastAssemblyIncomplete = false;
 
         // Record eye state for hysteresis check on next frame
         this.lastAssemblyEyePoint = dc.getView().getEyePoint();
@@ -1091,6 +1100,7 @@ public class ShapefilePolygons extends ShapefileRenderable implements OrderedRen
         if (tile.getGeometry() == null)
         {
             this.requestGeometry(dc, tile); // request the tile's geometry
+            this.lastAssemblyIncomplete = true; // reassemble once the geometry arrives
 
             if (this.currentAncestorTile != null) // try to use the ancestor's geometry
             {
