@@ -74,9 +74,12 @@ import gov.nasa.worldwind.util.WWXML;
  */
 public class WMSTiledImageLayer extends BasicTiledImageLayer
 {
+    // PNG is preferred over DDS: third-party servers (e.g. GeoServer) return DXT-compressed DDS with straight
+    // (non-premultiplied) alpha, which breaks TiledImageLayer's premultiplied blending and produces a white halo
+    // and blocky 4x4 artifacts around thin transparent features such as lines.
     private static final String[] formatOrderPreference = new String[]
         {
-            "image/dds", "image/png", "image/jpeg"
+            "image/png", "image/dds", "image/jpeg"
         };
 
     // Modified by seaglassfoundry.com - auto-refresh support for live WMS layers.
@@ -370,6 +373,13 @@ public class WMSTiledImageLayer extends BasicTiledImageLayer
             String message = Logging.getMessage("WMS.MissingCapabilityValues");
             Logging.logger().log(java.util.logging.Level.SEVERE, message, e);
             throw new IllegalArgumentException(message, e);
+        }
+
+        // Cache tiles in the format they are requested in. Left unset, BasicTiledImageLayer falls back to ".dds",
+        // which makes the download post-processor re-encode every PNG/JPEG tile as DXT, losing quality.
+        if (params.getValue(AVKey.FORMAT_SUFFIX) == null)
+        {
+            params.setValue(AVKey.FORMAT_SUFFIX, WWIO.makeSuffixForMimeType(params.getStringValue(AVKey.IMAGE_FORMAT)));
         }
 
         setFallbacks(params);
