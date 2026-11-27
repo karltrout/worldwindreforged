@@ -457,8 +457,9 @@ public class TextureTile extends Tile implements SurfaceTile
             gl.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, GL.GL_LINEAR);
         }
 
-        // Modified by seaglassfoundry.com - use nearest-neighbor for sharp pixel rendering
-        gl.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, GL.GL_NEAREST);
+        // Use bilinear magnification. Nearest-neighbor makes every image layer visibly pixelated (hard square texels,
+        // jagged lines) whenever the view zooms in beyond the finest available tile resolution.
+        gl.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, GL.GL_LINEAR);
 
         // Set the S and T wrapping modes to clamp to the texture edge. This way no border pixels will be sampled by
         // either the minification or magnification filters.
