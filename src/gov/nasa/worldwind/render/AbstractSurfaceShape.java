@@ -55,6 +55,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.WeakHashMap;
 
 import javax.xml.stream.XMLStreamException;
 
@@ -62,6 +63,7 @@ import com.jogamp.common.nio.Buffers;
 import com.jogamp.opengl.GL;
 import com.jogamp.opengl.GL2;
 import com.jogamp.opengl.GL2ES1;
+import com.jogamp.opengl.GLContext;
 import com.jogamp.opengl.fixedfunc.GLMatrixFunc;
 import com.jogamp.opengl.fixedfunc.GLPointerFunc;
 import com.jogamp.opengl.glu.GLU;
@@ -177,8 +179,18 @@ public abstract class AbstractSurfaceShape extends AbstractSurfaceObject impleme
     protected static final ThreadLocal<GL> currentGL = new ThreadLocal<>();
     // VBO cache: geometry key -> TessellationResult (VBO id + vertex count) per outline list
     protected Map<Object, List<TessellationResult>> vboCache = new HashMap<>();
-    /** VBOs pending deletion on the GL thread (added from any thread, consumed during drawOutline). */
-    protected static final List<Integer> pendingVBODeletes = Collections.synchronizedList(new ArrayList<>());
+    /**
+     * The GL context that owns the buffer ids held in {@link #vboCache} and {@link #interiorVboCache}. Buffer ids are
+     * only meaningful in the context that created them; a WorldWindow can be given a new context at any time (e.g. when
+     * its canvas moves to a monitor driven by another GPU), so the caches are discarded when the context changes.
+     */
+    protected volatile GLContext vboCacheContext;
+    /**
+     * Buffer ids pending deletion, per owning GL context (added from any thread, consumed on that context's GL thread).
+     * Weak keys: a destroyed context frees its own buffers, so its pending ids are simply dropped.
+     */
+    protected static final Map<GLContext, List<Integer>> pendingVBODeletes =
+        Collections.synchronizedMap(new WeakHashMap<>());
     // Shader-based interior fill rendering — one per GL context.
     protected static final GLContextLocal<SurfaceShapeFillShader> fillShaders = new GLContextLocal<>();
     protected static final GLContextLocal<Boolean> fillShaderFailed = new GLContextLocal<>();
@@ -790,17 +802,41 @@ public abstract class AbstractSurfaceShape extends AbstractSurfaceObject impleme
         this.sectorCache.clear();
         this.geometryCache.clear();
 
-        // Schedule deferred deletion of all cached VBOs
+        this.discardVboCaches();
+    }
+
+    /**
+     * Clears the outline and interior VBO caches, scheduling their buffers for deferred deletion in the GL context that
+     * created them.
+     */
+    protected void discardVboCaches()
+    {
+        GLContext owner = this.vboCacheContext;
+
         for (List<TessellationResult> vbos : this.vboCache.values()) {
-			scheduleVBODelete(vbos);
+			scheduleVBODelete(owner, vbos);
 		}
         this.vboCache.clear();
 
-        // Schedule deferred deletion of all cached interior VBOs
         for (InteriorVBOData data : this.interiorVboCache.values()) {
-			scheduleInteriorVBODelete(data);
+			scheduleInteriorVBODelete(owner, data);
 		}
         this.interiorVboCache.clear();
+    }
+
+    /**
+     * Ensures the VBO caches belong to the current GL context. If the shape was last drawn in another context, its
+     * cached buffer ids are meaningless here: binding one silently creates an empty buffer, and drawing from it reads
+     * address 0 (a native SIGSEGV on NVIDIA). Discard them and rebuild in this context.
+     */
+    protected void validateVboCacheContext(DrawContext dc)
+    {
+        GLContext current = dc.getGLContext();
+        if (current != this.vboCacheContext)
+        {
+            this.discardVboCaches(); // deleted later in the old context, never in this one
+            this.vboCacheContext = current;
+        }
     }
 
     //**************************************************************//
@@ -909,8 +945,9 @@ public abstract class AbstractSurfaceShape extends AbstractSurfaceObject impleme
     {
         this.determineActiveGeometry(dc, sdc);
 
-        // Flush any VBOs that were marked for deferred deletion (interior + outline)
-        flushPendingVBODeletes(dc.getGL());
+        // Drop VBOs cached for another GL context, then flush this context's deferred deletions (interior + outline)
+        this.validateVboCacheContext(dc);
+        flushPendingVBODeletes(dc);
 
         if (this.getActiveAttributes().isDrawInterior() && this.getActiveAttributes().getInteriorOpacity() > 0) {
 			this.drawInterior(dc, sdc);
@@ -1146,7 +1183,7 @@ public abstract class AbstractSurfaceShape extends AbstractSurfaceObject impleme
             // Evict old VBOs for this key
             InteriorVBOData old = this.interiorVboCache.put(geoKey, vboData);
             if (old != null) {
-				scheduleInteriorVBODelete(old);
+				scheduleInteriorVBODelete(this.vboCacheContext, old);
 			}
         }
 
@@ -1341,7 +1378,7 @@ public abstract class AbstractSurfaceShape extends AbstractSurfaceObject impleme
                         // Evict old VBOs for this key
                         List<TessellationResult> oldVBOs = this.vboCache.put(geoKey, newVBOs);
                         if (oldVBOs != null) {
-							scheduleVBODelete(oldVBOs);
+							scheduleVBODelete(this.vboCacheContext, oldVBOs);
 						}
 
                         this.drawOutlineFromVBOs(dc, newVBOs);
@@ -1528,38 +1565,57 @@ public abstract class AbstractSurfaceShape extends AbstractSurfaceObject impleme
     /**
      * Schedule interior VBOs for deferred deletion.
      */
-    protected static void scheduleInteriorVBODelete(InteriorVBOData data)
+    protected static void scheduleInteriorVBODelete(GLContext owner, InteriorVBOData data)
     {
-        pendingVBODeletes.add(data.vertexVboId);
-        pendingVBODeletes.add(data.indexVboId);
+        scheduleBufferDelete(owner, data.vertexVboId, data.indexVboId);
     }
 
     /**
      * Schedule VBOs for deferred deletion (safe for cross-thread eviction).
      */
-    private static void scheduleVBODelete(List<TessellationResult> vbos)
+    private static void scheduleVBODelete(GLContext owner, List<TessellationResult> vbos)
     {
-        for (TessellationResult tr : vbos) {
-			pendingVBODeletes.add(tr.vboId);
+        int[] ids = new int[vbos.size()];
+        for (int i = 0; i < ids.length; i++) {
+			ids[i] = vbos.get(i).vboId;
 		}
+        scheduleBufferDelete(owner, ids);
     }
 
     /**
-     * Flush any VBOs that have been marked for deferred deletion.
+     * Queues buffer ids for deletion in the context that owns them. Ids with no known owner are dropped: deleting them
+     * in some other context would destroy that context's unrelated buffers with the same ids.
      */
-    private static void flushPendingVBODeletes(GL gl)
+    private static void scheduleBufferDelete(GLContext owner, int... ids)
     {
-        if (pendingVBODeletes.isEmpty()) {
+        if (owner == null || ids.length == 0) {
 			return;
 		}
 
+        synchronized (pendingVBODeletes)
+        {
+            List<Integer> list = pendingVBODeletes.computeIfAbsent(owner, k -> new ArrayList<>());
+            for (int id : ids) {
+				list.add(id);
+			}
+        }
+    }
+
+    /**
+     * Flush the buffers marked for deferred deletion in the current GL context.
+     */
+    private static void flushPendingVBODeletes(DrawContext dc)
+    {
         List<Integer> toDelete;
         synchronized (pendingVBODeletes)
         {
-            toDelete = new ArrayList<>(pendingVBODeletes);
-            pendingVBODeletes.clear();
+            toDelete = pendingVBODeletes.remove(dc.getGLContext());
         }
+        if (toDelete == null || toDelete.isEmpty()) {
+			return;
+		}
 
+        GL gl = dc.getGL();
         int[] ids = new int[toDelete.size()];
         for (int i = 0; i < ids.length; i++) {
 			ids[i] = toDelete.get(i);
