@@ -113,6 +113,11 @@ public class RectangularTessellator extends WWObjectImpl implements Tessellator
         protected final FloatBuffer texCoords;
         protected final IntBuffer indices;
         protected long time;
+        /**
+         * Whether the elevations the tile was built from were as detailed as it asked for. Tiles built while finer
+         * elevation tiles were still loading are rebuilt every {@link #updateFrequency} ms until they are complete.
+         */
+        protected boolean elevationsComplete;
         protected Object vboCacheKey = new Object();
         protected boolean isVboBound = false;
         // seaglassfoundry.com: globe state key at build time for event-driven invalidation
@@ -771,9 +776,14 @@ public class RectangularTessellator extends WWObjectImpl implements Tessellator
         tile.ri = (RenderInfo) cache.getObject(cacheKey);
         if (tile.ri != null)
         {
-            // Skip rebuild if globe state hasn't changed since this tile was built
+            // Skip rebuild if globe state hasn't changed since this tile was built. The state key does not change when
+            // elevation tiles arrive, so a tile built before its elevations were loaded is also rebuilt, at the
+            // original update frequency, until its elevations are complete; otherwise it would keep the coarser
+            // fill-in heights (cliffs at elevation tile edges) for as long as it stays cached.
             Object currentGlobeState = dc.getGlobe().getStateKey(dc);
-            if (tile.ri.globeStateKey != null && tile.ri.globeStateKey.equals(currentGlobeState)) {
+            if (tile.ri.globeStateKey != null && tile.ri.globeStateKey.equals(currentGlobeState)
+                && (tile.ri.elevationsComplete
+                    || System.currentTimeMillis() - tile.ri.time < this.getUpdateFrequency())) {
 				return;
 			}
         }
@@ -808,7 +818,8 @@ public class RectangularTessellator extends WWObjectImpl implements Tessellator
 			this.reusableElevations = new double[latlons.size()];
 		}
         double[] elevations = this.reusableElevations;
-        dc.getGlobe().getElevations(tile.sector, latlons, tile.getResolution(), elevations);
+        double achievedResolution = dc.getGlobe().getElevations(tile.sector, latlons, tile.getResolution(),
+            elevations);
 
         double verticalExaggeration = dc.getVerticalExaggeration();
 
@@ -869,10 +880,12 @@ public class RectangularTessellator extends WWObjectImpl implements Tessellator
         if (tile.ri != null)
         {
             tile.ri.update(dc);
+            tile.ri.elevationsComplete = achievedResolution <= tile.getResolution();
             return false;
         }
 
         tile.ri = new RenderInfo(dc, density, verts, refCenter);
+        tile.ri.elevationsComplete = achievedResolution <= tile.getResolution();
         return true;
     }
 
