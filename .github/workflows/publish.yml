@@ -1,0 +1,39 @@
+# Publishes the library to GitHub Packages (Maven) when a version tag such as v0.0.2.1 is pushed.
+# The tag must match the version in pom.xml. Tests are not run here; run them locally before tagging.
+name: Publish package
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+          server-id: github   # matches distributionManagement; uses GITHUB_ACTOR and GITHUB_TOKEN
+
+      - name: Check the tag matches the pom version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          version=$(mvn --batch-mode -q -DforceStdout help:evaluate -Dexpression=project.version)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match pom version $version"
+            exit 1
+          fi
+
+      - name: Build and publish
+        run: mvn --batch-mode -DskipTests deploy
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
