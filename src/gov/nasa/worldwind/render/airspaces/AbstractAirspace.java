@@ -147,6 +147,7 @@ public abstract class AbstractAirspace extends WWObjectImpl
     protected SurfaceShape surfaceShape;
     protected boolean mustRegenerateSurfaceShape;
     protected boolean drawSurfaceShape;
+    protected boolean keepAltitudeOn2DGlobe;
     protected long frameTimeStamp;
     protected boolean alwaysOnTop = false;
     // Geometry computation and rendering support.
@@ -518,6 +519,40 @@ public abstract class AbstractAirspace extends WWObjectImpl
         return this.outlinePickWidth;
     }
 
+    /**
+     * Indicates whether this airspace keeps its 3D shape on a 2D (flat) globe. WorldWind normally draws airspaces on a
+     * flat globe as flat surface shapes; with this set, the volume is drawn with its floor and ceiling, which shows
+     * when the view is tilted.
+     *
+     * @return {@code true} if the 3D shape is kept on 2D globes. The default is {@code false}.
+     */
+    public boolean isKeepAltitudeOn2DGlobe()
+    {
+        return this.keepAltitudeOn2DGlobe;
+    }
+
+    /**
+     * Specifies whether this airspace keeps its 3D shape on a 2D (flat) globe.
+     *
+     * @param keep {@code true} to draw the volume on 2D globes, {@code false} to draw a flat surface shape there.
+     */
+    public void setKeepAltitudeOn2DGlobe(boolean keep)
+    {
+        this.keepAltitudeOn2DGlobe = keep;
+    }
+
+    /**
+     * Indicates whether this airspace is drawn as a flat surface shape in a frame.
+     *
+     * @param dc the current draw context.
+     * @return {@code true} if drawn as a surface shape: always when requested, and on 2D globes unless the altitude is
+     * kept there.
+     */
+    protected boolean isDrawnOnSurface(DrawContext dc)
+    {
+        return this.isDrawSurfaceShape() || (dc.is2DGlobe() && !this.keepAltitudeOn2DGlobe);
+    }
+
     /** {@inheritDoc} */
     @Override
     public void setOutlinePickWidth(int outlinePickWidth)
@@ -794,7 +829,7 @@ public abstract class AbstractAirspace extends WWObjectImpl
         if (!this.isVisible())
             return;
 
-        if (dc.is2DGlobe() || this.isDrawSurfaceShape())
+        if (this.isDrawnOnSurface(dc))
         {
             if (this.surfaceShape == null)
             {
@@ -904,7 +939,7 @@ public abstract class AbstractAirspace extends WWObjectImpl
         if (!this.isVisible())
             return;
 
-        if ((dc.is2DGlobe() || this.isDrawSurfaceShape()) && this.surfaceShape != null)
+        if (this.isDrawnOnSurface(dc) && this.surfaceShape != null)
         {
             this.surfaceShape.render(dc);
             return;
