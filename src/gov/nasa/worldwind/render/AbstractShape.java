@@ -959,7 +959,8 @@ public abstract class AbstractShape extends WWObjectImpl
     @Override
     public void preRender(DrawContext dc)
     {
-        if (dc.getGlobe() instanceof Globe2D)
+        // A shape that keeps its altitude on a 2D globe is drawn as itself, not flattened into a surface shape.
+        if (dc.getGlobe() instanceof Globe2D && !this.keepAltitudeOn2DGlobe)
         {
             if (this.surfaceShape == null)
             {
@@ -1041,7 +1042,7 @@ public abstract class AbstractShape extends WWObjectImpl
             throw new IllegalArgumentException(msg);
         }
 
-        if (dc.getGlobe() instanceof Globe2D && this.surfaceShape != null)
+        if (dc.getGlobe() instanceof Globe2D && this.surfaceShape != null && !this.keepAltitudeOn2DGlobe)
         {
             this.surfaceShape.render(dc);
             return;
