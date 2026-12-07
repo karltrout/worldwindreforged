@@ -240,6 +240,7 @@ public abstract class AbstractShape extends WWObjectImpl
     protected ShapeAttributes activeAttributes = new BasicShapeAttributes(); // re-determined each frame
 
     protected boolean highlighted;
+    protected boolean keepAltitudeOn2DGlobe;
     protected boolean dragEnabled = true;
     protected boolean visible = true;
     protected int altitudeMode = DEFAULT_ALTITUDE_MODE;
@@ -477,6 +478,40 @@ public abstract class AbstractShape extends WWObjectImpl
         if (this.surfaceShape != null) {
 			this.surfaceShape.setHighlightAttributes(highlightAttrs);
 		}
+    }
+
+
+    /**
+     * Indicates whether this shape keeps its altitude on a 2D (flat) globe. WorldWind normally draws everything on a
+     * flat globe on the ground; with this set, an absolute or relative-to-ground shape is drawn at its altitude,
+     * which shows when the view is tilted.
+     *
+     * @return {@code true} if the altitude is kept on 2D globes. The default is {@code false}.
+     */
+    public boolean isKeepAltitudeOn2DGlobe()
+    {
+        return this.keepAltitudeOn2DGlobe;
+    }
+
+    /**
+     * Specifies whether this shape keeps its altitude on a 2D (flat) globe.
+     *
+     * @param keep {@code true} to draw it at its altitude on 2D globes, {@code false} to clamp it to the ground there.
+     */
+    public void setKeepAltitudeOn2DGlobe(boolean keep)
+    {
+        this.keepAltitudeOn2DGlobe = keep;
+    }
+
+    /**
+     * Indicates whether this shape is clamped to the ground because the globe is 2D.
+     *
+     * @param dc the current draw context.
+     * @return {@code true} if the globe is 2D and the altitude is not kept there.
+     */
+    protected boolean isClampedOn2DGlobe(DrawContext dc)
+    {
+        return dc.is2DGlobe() && !this.keepAltitudeOn2DGlobe;
     }
 
     @Override
@@ -1572,7 +1607,7 @@ public abstract class AbstractShape extends WWObjectImpl
      */
     protected Vec4 computePoint(DrawContext dc, Terrain terrain, Position position)
     {
-        if (this.getAltitudeMode() == WorldWind.CLAMP_TO_GROUND || dc.is2DGlobe()) {
+        if (this.getAltitudeMode() == WorldWind.CLAMP_TO_GROUND || this.isClampedOn2DGlobe(dc)) {
 			return terrain.getSurfacePoint(position.getLatitude(), position.getLongitude(), 0d);
 		} else if (this.getAltitudeMode() == WorldWind.RELATIVE_TO_GROUND) {
 			return terrain.getSurfacePoint(position);

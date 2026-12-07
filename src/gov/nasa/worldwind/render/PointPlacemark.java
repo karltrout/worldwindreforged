@@ -251,6 +251,7 @@ public class PointPlacemark extends WWObjectImpl
     protected boolean enableBatchPicking = true;
     protected Object delegateOwner;
     protected boolean clipToHorizon = true;
+    protected boolean keepAltitudeOn2DGlobe;
     protected boolean enableDecluttering = false;
     protected boolean enableLabelPicking = false;
     protected boolean alwaysOnTop = false;
@@ -611,6 +612,39 @@ public class PointPlacemark extends WWObjectImpl
     public void setClipToHorizon(boolean clipToHorizon)
     {
         this.clipToHorizon = clipToHorizon;
+    }
+
+    /**
+     * Indicates whether this placemark keeps its altitude on a 2D (flat) globe. WorldWind normally draws everything on a
+     * flat globe on the ground; with this set, an absolute or relative-to-ground placemark is drawn at its altitude with its line to the ground,
+     * which shows when the view is tilted.
+     *
+     * @return {@code true} if the altitude is kept on 2D globes. The default is {@code false}.
+     */
+    public boolean isKeepAltitudeOn2DGlobe()
+    {
+        return this.keepAltitudeOn2DGlobe;
+    }
+
+    /**
+     * Specifies whether this placemark keeps its altitude on a 2D (flat) globe.
+     *
+     * @param keep {@code true} to draw it at its altitude on 2D globes, {@code false} to clamp it to the ground there.
+     */
+    public void setKeepAltitudeOn2DGlobe(boolean keep)
+    {
+        this.keepAltitudeOn2DGlobe = keep;
+    }
+
+    /**
+     * Indicates whether this placemark is clamped to the ground because the globe is 2D.
+     *
+     * @param dc the current draw context.
+     * @return {@code true} if the globe is 2D and the altitude is not kept there.
+     */
+    protected boolean isClampedOn2DGlobe(DrawContext dc)
+    {
+        return dc.is2DGlobe() && !this.keepAltitudeOn2DGlobe;
     }
 
     /**
@@ -1400,7 +1434,7 @@ public class PointPlacemark extends WWObjectImpl
      */
     protected boolean isDrawLine(DrawContext dc, OrderedPlacemark opm)
     {
-        if (!this.isLineEnabled() || dc.is2DGlobe() || this.getAltitudeMode() == WorldWind.CLAMP_TO_GROUND
+        if (!this.isLineEnabled() || this.isClampedOn2DGlobe(dc) || this.getAltitudeMode() == WorldWind.CLAMP_TO_GROUND
             || opm.terrainPoint == null) {
 			return false;
 		}
@@ -1679,7 +1713,7 @@ public class PointPlacemark extends WWObjectImpl
 			return;
 		}
 
-        if (this.altitudeMode == WorldWind.CLAMP_TO_GROUND || dc.is2DGlobe())
+        if (this.altitudeMode == WorldWind.CLAMP_TO_GROUND || this.isClampedOn2DGlobe(dc))
         {
             opm.placePoint = dc.computeTerrainPoint(pos.getLatitude(), pos.getLongitude(), 0);
         }
@@ -1699,7 +1733,7 @@ public class PointPlacemark extends WWObjectImpl
 		}
 
         // Compute a terrain point if needed.
-        if (this.isLineEnabled() && this.altitudeMode != WorldWind.CLAMP_TO_GROUND && !dc.is2DGlobe()) {
+        if (this.isLineEnabled() && this.altitudeMode != WorldWind.CLAMP_TO_GROUND && !this.isClampedOn2DGlobe(dc)) {
 			opm.terrainPoint = dc.computeTerrainPoint(pos.getLatitude(), pos.getLongitude(), 0);
 		}
 

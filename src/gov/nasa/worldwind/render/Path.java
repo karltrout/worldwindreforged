@@ -1216,7 +1216,7 @@ public class Path extends AbstractShape {
      * terrain, and <code>false</code> otherwise.
      */
     protected boolean isSurfacePath(DrawContext dc) {
-        return this.isSurfacePath() || dc.is2DGlobe();
+        return this.isSurfacePath() || this.isClampedOn2DGlobe(dc);
     }
 
     /**
@@ -1697,7 +1697,7 @@ public class Path extends AbstractShape {
 
         FloatBuffer path = pathData.renderedPath;
 
-        if (this.getAltitudeMode() == WorldWind.CLAMP_TO_GROUND || dc.is2DGlobe()) {
+        if (this.getAltitudeMode() == WorldWind.CLAMP_TO_GROUND || this.isClampedOn2DGlobe(dc)) {
             path = this.computePointsRelativeToTerrain(dc, positions, offset, path, pathData);
         } else if (this.getAltitudeMode() == WorldWind.RELATIVE_TO_GROUND) {
             path = this.computePointsRelativeToTerrain(dc, positions, null, path, pathData);
