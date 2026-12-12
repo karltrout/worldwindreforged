@@ -83,6 +83,7 @@ import com.jogamp.common.nio.Buffers;
 import gov.nasa.worldwind.Configuration;
 import gov.nasa.worldwind.avlist.AVKey;
 import gov.nasa.worldwind.exception.WWRuntimeException;
+import gov.nasa.worldwind.retrieve.RequestHeaders;
 
 /**
  * @author Tom Gaskins
@@ -545,6 +546,21 @@ public class WWIO
     }
 
     /**
+     * Opens an input stream on a URL, like {@link URL#openStream()}, but with the headers from {@link
+     * gov.nasa.worldwind.retrieve.RequestHeaders} added to HTTP and HTTPS requests.
+     *
+     * @param url the URL to open.
+     *
+     * @return the input stream.
+     *
+     * @throws IOException if the stream cannot be opened.
+     */
+    public static InputStream openURLStream(URL url) throws IOException
+    {
+        return RequestHeaders.openConnection(url, null).getInputStream();
+    }
+
+    /**
      * Reads all the bytes from the specified {@link URL}, returning the bytes as a {@link ByteBuffer} with the current
      * JVM byte order. This returns a direct ByteBuffer if allocateDirect is true, and returns a non-direct ByteBuffer
      * otherwise. Direct buffers are backed by native memory, and may resite outside of the normal garbage-collected
@@ -571,7 +587,7 @@ public class WWIO
         InputStream is = null;
         try
         {
-            is = url.openStream();
+            is = openURLStream(url);
             return readStreamToBuffer(is, allocateDirect);
         }
         finally
@@ -2151,7 +2167,7 @@ public class WWIO
 		} else if (src instanceof java.io.File) {
 			r = new java.io.FileReader((java.io.File) src);
 		} else if (src instanceof java.net.URL) {
-			r = new java.io.InputStreamReader(((java.net.URL) src).openStream());
+			r = new java.io.InputStreamReader(openURLStream((java.net.URL) src));
 		} else if (src instanceof String) {
 			r = new java.io.StringReader((String) src);
 		}
@@ -2187,11 +2203,11 @@ public class WWIO
         }
         else if (src instanceof URL)
         {
-            return ((URL) src).openStream();
+            return openURLStream((URL) src);
         }
         else if (src instanceof URI)
         {
-            return ((URI) src).toURL().openStream();
+            return openURLStream(((URI) src).toURL());
         }
         else if (src instanceof File)
         {
@@ -2214,7 +2230,7 @@ public class WWIO
 
         URL url = WWIO.makeURL(sourceName);
         if (url != null) {
-			return url.openStream();
+			return openURLStream(url);
 		}
 
         Object streamOrException = getFileOrResourceAsStream(sourceName, null);

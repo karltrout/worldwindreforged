@@ -5,7 +5,7 @@
 
     <groupId>io.cannonforge</groupId>
     <artifactId>worldwindreforged</artifactId>
-    <version>0.0.2.5</version>
+    <version>0.0.2.6</version>
     <packaging>jar</packaging>
 
     <name>World Wind Reforged</name>

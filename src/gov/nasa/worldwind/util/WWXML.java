@@ -81,6 +81,7 @@ import gov.nasa.worldwind.exception.WWRuntimeException;
 import gov.nasa.worldwind.geom.LatLon;
 import gov.nasa.worldwind.geom.Sector;
 import gov.nasa.worldwind.render.ScreenCredit;
+import gov.nasa.worldwind.retrieve.RequestHeaders;
 import gov.nasa.worldwind.render.ScreenCreditImage;
 
 /**
@@ -252,7 +253,7 @@ public class WWXML
 
         try
         {
-            InputStream inputStream = url.openStream();
+            InputStream inputStream = WWIO.openURLStream(url);
             return openDocumentStream(inputStream);
         }
         catch (IOException e)
@@ -494,7 +495,7 @@ public class WWXML
 
         try
         {
-            java.net.URLConnection connection = url.openConnection();
+            java.net.URLConnection connection = RequestHeaders.openConnection(url, null);
             connection.setConnectTimeout(30000);
             connection.setReadTimeout(30000);
             InputStream inputStream = connection.getInputStream();

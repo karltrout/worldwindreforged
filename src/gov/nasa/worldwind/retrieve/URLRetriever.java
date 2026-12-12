@@ -438,6 +438,7 @@ public abstract class URLRetriever extends WWObjectImpl implements Retriever
 
         this.connection.setConnectTimeout(this.connectTimeout);
         this.connection.setReadTimeout(this.readTimeout);
+        RequestHeaders.apply(this.connection);
 
         return connection;
     }
