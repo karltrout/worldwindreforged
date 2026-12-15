@@ -257,6 +257,7 @@ public class GpuTriangulator
 
         if (!gl.isGL4())
         {
+            Logging.logger().info("GpuTriangulator: no GL4 context; polygons are triangulated on the CPU");
             gpuChecked = true;
             gpuAvailable = false;
             return;
@@ -268,6 +269,7 @@ public class GpuTriangulator
         gl4.glGetIntegerv(GL3ES3.GL_MAX_COMPUTE_WORK_GROUP_COUNT, val, 0);
         if (val[0] == 0)
         {
+            Logging.logger().info("GpuTriangulator: no compute shader support; polygons are triangulated on the CPU");
             gpuChecked = true;
             gpuAvailable = false;
             return;
@@ -276,6 +278,7 @@ public class GpuTriangulator
         this.program = compileComputeProgram(gl4, COMPUTE_SOURCE, "triangulator");
         if (this.program == 0)
         {
+            Logging.logger().warning("GpuTriangulator: compute shader unusable; polygons are triangulated on the CPU");
             gpuChecked = true;
             gpuAvailable = false;
             return;
@@ -285,6 +288,7 @@ public class GpuTriangulator
         this.available = true;
         gpuChecked = true;
         gpuAvailable = true;
+        Logging.logger().info("GpuTriangulator initialised — compute shader polygon triangulation active");
     }
 
     public void dispose(GL gl)

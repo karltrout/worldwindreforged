@@ -369,6 +369,8 @@ public class ShapefilePolygons extends ShapefileRenderable implements OrderedRen
         protected long mergedStateID;
         // GPU triangulation: prepared on background thread, dispatched on render thread
         protected volatile GpuTessellationData gpuPendingData;
+        // Built without interior triangles because no record drew an interior at the time
+        protected boolean outlineOnly;
 
         public ShapefileGeometry(ShapefileRenderable shape, Sector sector, double resolution)
         {
@@ -532,6 +534,14 @@ public class ShapefilePolygons extends ShapefileRenderable implements OrderedRen
     protected PriorityQueue<Runnable> requestQueue = new PriorityQueue<>();
     protected MemoryCache cache = WorldWind.getMemoryCache(ShapefileGeometry.class.getName());
     protected long recordStateID;
+    /**
+     * Whether any record's active attributes draw an interior. When none do (an outline-only layer such as state
+     * boundaries), tiles skip polygon triangulation, which for detailed coastlines can take minutes on the CPU.
+     * Refreshed on the rendering thread whenever {@link #recordStateID} changes; attributes changed in place without
+     * {@link ShapefileRenderable.Record#setAttributes} are not noticed.
+     */
+    protected volatile boolean interiorNeeded = true;
+    protected long interiorStateID = -1;
     // Properties supporting picking and rendering.
     protected PickSupport pickSupport = new PickSupport();
     protected HashMap<Integer, Color> pickColorMap = new HashMap<>();
@@ -673,6 +683,27 @@ public class ShapefilePolygons extends ShapefileRenderable implements OrderedRen
         this.recordStateID++;
     }
 
+    /** Works out {@link #interiorNeeded} again if any record changed since the last time. */
+    protected void updateInteriorNeeded()
+    {
+        if (this.interiorStateID == this.recordStateID)
+            return;
+        this.interiorStateID = this.recordStateID;
+        boolean needed = false;
+        for (ShapefileRenderable.Record record : this.records)
+        {
+            if (record == null)
+                continue;
+            ShapeAttributes attrs = this.determineActiveAttributes(record);
+            if (attrs != null && attrs.isDrawInterior())
+            {
+                needed = true;
+                break;
+            }
+        }
+        this.interiorNeeded = needed;
+    }
+
     protected ShapefilePolygons.Record createRecord(ShapefileRecord shapefileRecord)
     {
         return new ShapefilePolygons.Record(this, shapefileRecord);
@@ -769,6 +800,8 @@ public class ShapefilePolygons extends ShapefileRenderable implements OrderedRen
 
         if (!this.visible || (this.getRecordCount() == 0)) // shapefile is empty or contains only null records
             return;
+
+        this.updateInteriorNeeded();
 
         Extent extent = this.getOrComputeExtent(dc, this.sector);
 
@@ -1097,6 +1130,13 @@ public class ShapefilePolygons extends ShapefileRenderable implements OrderedRen
 
     protected void addTile(DrawContext dc, ShapefileTile tile)
     {
+        if (tile.getGeometry() != null && tile.getGeometry().outlineOnly && this.interiorNeeded)
+        {
+            // Built while nothing drew an interior; an interior is drawn now, so build it again with triangles.
+            this.cache.remove(tile);
+            tile.setGeometry(null);
+        }
+
         if (tile.getGeometry() == null)
         {
             this.requestGeometry(dc, tile); // request the tile's geometry
@@ -1363,6 +1403,15 @@ public class ShapefilePolygons extends ShapefileRenderable implements OrderedRen
         int[][] outlineIndices = recOutlineIndices.toArray(new int[0][]);
         int[] polySlots = polyRecordSlot.stream().mapToInt(x -> x).toArray();
 
+        // Outline-only: no record draws an interior, so the triangles would never be used. Keep the outlines alone.
+        if (!this.interiorNeeded)
+        {
+            this.setGeometryVertices(geom, allVertices, xOffset, yOffset);
+            addRecordIndices(geom, ordinals, vertexRanges, outlineIndices, polySlots, null);
+            geom.outlineOnly = true;
+            return true;
+        }
+
         // GPU fast path: pack merged ring data for dispatch on the render thread.
         // The render thread will call dispatchGpuTriangulation() to run the compute shader
         // and populate geom.recordIndices. Falls back to CPU path if GPU unavailable.
@@ -1432,12 +1481,26 @@ public class ShapefilePolygons extends ShapefileRenderable implements OrderedRen
 
     /**
      * Concatenates per-polygon triangle indices into one {@link RecordIndices} per record. Records whose polygons
-     * produced no triangles are omitted, matching the GLU path.
+     * produced no triangles are omitted, matching the GLU path. With no triangles at all ({@code polygonTris} null,
+     * an outline-only layer) every record is kept with an empty interior.
      */
     protected static void addRecordIndices(ShapefileGeometry geom, int[] recordOrdinals, int[][] vertexRanges,
                                            int[][] outlineIndices, int[] polygonRecordSlots, int[][] polygonTris)
     {
         int numRecords = recordOrdinals.length;
+        if (polygonTris == null)
+        {
+            for (int s = 0; s < numRecords; s++)
+            {
+                RecordIndices ri = new RecordIndices(recordOrdinals[s]);
+                ri.vertexRange.location = vertexRanges[s][0];
+                ri.vertexRange.length = vertexRanges[s][1];
+                ri.interiorIndices = IntBuffer.wrap(new int[0]);
+                ri.outlineIndices = IntBuffer.wrap(outlineIndices[s]);
+                geom.recordIndices.add(ri);
+            }
+            return;
+        }
         int[] sizes = new int[numRecords];
         for (int p = 0; p < polygonTris.length; p++)
         {
