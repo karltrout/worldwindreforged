@@ -216,6 +216,18 @@ public class TextureTile extends Tile implements SurfaceTile
 
     public void setTexture(GpuResourceCache tc, Texture texture)
     {
+        this.setTexture(tc, texture, 0);
+    }
+
+    /**
+     * Puts the texture in the cache, counted at the given size.
+     *
+     * @param tc      the texture cache
+     * @param texture the texture
+     * @param bytes   the GPU memory the texture takes; 0 or less to use JOGL's estimate
+     */
+    public void setTexture(GpuResourceCache tc, Texture texture, long bytes)
+    {
         if (tc == null)
         {
             String message = Logging.getMessage("nullValue.TextureCacheIsNull");
@@ -223,13 +235,63 @@ public class TextureTile extends Tile implements SurfaceTile
             throw new IllegalStateException(message);
         }
 
-        tc.put(this.getTileKey(), texture);
+        if (bytes > 0) {
+            tc.put(this.getTileKey(), texture, GpuResourceCache.TEXTURE, bytes);
+        } else {
+            tc.put(this.getTileKey(), texture);
+        }
         this.updateTime.set(System.currentTimeMillis());
 
         // No more need for texture data; allow garbage collector and memory cache to reclaim it.
         // This also signals that new texture data has been converted.
         this.textureData = null;
         this.updateMemoryCache();
+    }
+
+    /**
+     * The GPU memory a texture made from this data takes. JOGL's estimate is the size of the decoded image, which for
+     * a colour-mapped PNG (radar, charts) is one byte per pixel; the GPU stores it expanded to RGBA, plus a third
+     * more for mipmaps - over five times the estimate. Counting the estimate let the texture cache hold several times
+     * its budget (5 GB for a "1000 MB" cache), enough to exhaust a machine whose GPU shares system memory.
+     *
+     * @param data the texture data
+     * @return bytes; 0 if unknown
+     */
+    static long gpuBytes(TextureData data)
+    {
+        if (data == null) {
+            return 0;
+        }
+        long estimate = data.getEstimatedMemorySize();
+        if (data.isDataCompressed()) {
+            return estimate; // DXT data is uploaded as is
+        }
+        long bytes = (long) data.getWidth() * data.getHeight() * bytesPerPixel(data.getInternalFormat());
+        if (data.getMipmap() || data.getMipmapData() != null) {
+            bytes += bytes / 3;
+        }
+        return Math.max(bytes, estimate);
+    }
+
+    private static int bytesPerPixel(int internalFormat)
+    {
+        switch (internalFormat)
+        {
+            case GL.GL_ALPHA:
+            case GL.GL_LUMINANCE:
+            case GL2.GL_RED:
+            case GL.GL_ALPHA8:
+            case GL.GL_LUMINANCE8:
+            case GL2.GL_R8:
+                return 1;
+            case GL.GL_LUMINANCE_ALPHA:
+            case GL.GL_LUMINANCE8_ALPHA8:
+            case GL2.GL_RG:
+            case GL2.GL_RG8:
+                return 2;
+            default:
+                return 4; // RGBA, and RGB, which GPUs pad to four bytes
+        }
     }
 
     public Vec4 getCentroidPoint(Globe globe)
@@ -393,9 +455,10 @@ public class TextureTile extends Tile implements SurfaceTile
             throw new IllegalStateException(msg);
         }
 
+        TextureData data = this.getTextureData();
         try
         {
-            t = TextureIO.newTexture(this.getTextureData());
+            t = TextureIO.newTexture(data);
         }
         catch (Exception e)
         {
@@ -404,7 +467,7 @@ public class TextureTile extends Tile implements SurfaceTile
             return null;
         }
 
-        this.setTexture(dc.getTextureCache(), t);
+        this.setTexture(dc.getTextureCache(), t, gpuBytes(data));
         t.bind(dc.getGL());
 
         this.setTextureParameters(dc, t);
