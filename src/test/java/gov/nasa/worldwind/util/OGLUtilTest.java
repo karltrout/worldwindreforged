@@ -35,10 +35,15 @@ import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
 
 import com.jogamp.opengl.*;
+import com.jogamp.opengl.util.texture.awt.AWTTextureIO;
+import java.awt.image.*;
 import java.io.*;
+import javax.imageio.ImageIO;
 import java.net.URL;
+import java.nio.ByteBuffer;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 
 @RunWith(JUnit4.class)
 public class OGLUtilTest
@@ -183,5 +188,48 @@ public class OGLUtilTest
 
         assertEquals(td.getWidth(), 32);
         assertEquals(td.getHeight(), 32);
+    }
+
+    /** Palette images give the same texture bytes as JOGL's own conversion, which they no longer go through. */
+    @Test
+    public void testPaletteImagesMatchJogl() throws IOException
+    {
+        byte[] r = {0, (byte) 255, 10, (byte) 200}, g = {0, 0, (byte) 128, 99}, b = {0, 0, (byte) 255, 1};
+        byte[] a = {0, (byte) 255, (byte) 128, 7};
+        IndexColorModel translucent = new IndexColorModel(8, 4, r, g, b, a);
+        IndexColorModel opaque = new IndexColorModel(8, 4, r, g, b);
+        IndexColorModel twoBit = new IndexColorModel(2, 4, r, g, b, a);
+
+        assertSameAsJogl(fill(new BufferedImage(37, 13, BufferedImage.TYPE_BYTE_INDEXED, translucent)), GL.GL_RGBA);
+        assertSameAsJogl(fill(new BufferedImage(37, 13, BufferedImage.TYPE_BYTE_INDEXED, opaque)), GL.GL_RGB);
+        assertSameAsJogl(fill(new BufferedImage(37, 13, BufferedImage.TYPE_BYTE_BINARY, twoBit)), GL.GL_RGBA);
+        assertSameAsJogl(ImageIO.read(new File("./testData/32x32-icon-nasa-indexed-color.png")), GL.GL_RGBA);
+    }
+
+    private static BufferedImage fill(BufferedImage image)
+    {
+        WritableRaster raster = image.getRaster();
+        for (int y = 0; y < image.getHeight(); y++)
+        {
+            for (int x = 0; x < image.getWidth(); x++)
+            {
+                raster.setSample(x, y, 0, (x * 7 + y * 3) % 4);
+            }
+        }
+        return image;
+    }
+
+    private void assertSameAsJogl(BufferedImage image, int format)
+    {
+        TextureData jogl = AWTTextureIO.newTextureData(this.glProfile, image, false);
+        TextureData ours = OGLUtil.newTextureData(this.glProfile, image, false);
+        assertEquals(format, ours.getPixelFormat());
+        assertEquals(jogl.getPixelFormat(), ours.getPixelFormat());
+        assertEquals(jogl.getInternalFormat(), ours.getInternalFormat());
+        assertEquals(jogl.getPixelType(), ours.getPixelType());
+        assertEquals(jogl.getMustFlipVertically(), ours.getMustFlipVertically());
+        assertEquals(jogl.getAlignment(), ours.getAlignment());
+        assertTrue(((ByteBuffer) jogl.getBuffer()).duplicate().rewind()
+            .equals(((ByteBuffer) ours.getBuffer()).duplicate().rewind()));
     }
 }

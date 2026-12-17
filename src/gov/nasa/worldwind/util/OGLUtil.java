@@ -28,11 +28,16 @@
 package gov.nasa.worldwind.util;
 
 import java.awt.image.BufferedImage;
+import java.awt.image.DataBufferByte;
+import java.awt.image.IndexColorModel;
+import java.awt.image.PixelInterleavedSampleModel;
+import java.awt.image.Raster;
 import java.io.BufferedInputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URL;
+import java.nio.ByteBuffer;
 
 import javax.imageio.ImageIO;
 
@@ -597,7 +602,7 @@ public class OGLUtil
         {
             BufferedImage img = ImageIO.read(stream);
             if (img != null) {
-				return AWTTextureIO.newTextureData(glp, img, useMipMaps);
+				return newTextureData(glp, img, useMipMaps);
 			}
         }
 
@@ -628,10 +633,91 @@ public class OGLUtil
         {
             BufferedImage img = ImageIO.read(file);
             if (img != null) {
-				return AWTTextureIO.newTextureData(glp, img, useMipMaps);
+				return newTextureData(glp, img, useMipMaps);
 			}
         }
 
         return TextureIO.newTextureData(glp, file, useMipMaps, null);
+    }
+
+    /**
+     * Creates TextureData from an image already read. Does no OpenGL work.
+     * <p>
+     * Palette images (PNGs with a colour table, as weather and satellite tiles usually are) are turned into RGB or
+     * premultiplied RGBA bytes here, through the palette. JOGL would otherwise convert them pixel by pixel through
+     * Java2D the first time the texture is drawn, on the rendering thread, at several times the cost. The bytes are
+     * the same as JOGL's conversion gives. Other images go to JOGL as before.
+     *
+     * @param glp        the OpenGL Profile this texture data should be created for.
+     * @param image      the image.
+     * @param useMipMaps whether mipmaps should be produced for this texture.
+     *
+     * @return the texture data for the image.
+     */
+    public static TextureData newTextureData(GLProfile glp, BufferedImage image, boolean useMipMaps)
+    {
+        if (image.getColorModel() instanceof IndexColorModel palette)
+        {
+            return paletteTextureData(glp, image, palette, useMipMaps);
+        }
+        return AWTTextureIO.newTextureData(glp, image, useMipMaps);
+    }
+
+    private static TextureData paletteTextureData(GLProfile glp, BufferedImage image, IndexColorModel palette,
+        boolean useMipMaps)
+    {
+        int width = image.getWidth();
+        int height = image.getHeight();
+        boolean alpha = palette.hasAlpha();
+        int size = palette.getMapSize();
+
+        // The palette as the texture's bytes, with the colour premultiplied by alpha as Java2D does it.
+        byte[] reds = new byte[256], greens = new byte[256], blues = new byte[256], alphas = new byte[256];
+        for (int i = 0; i < size; i++)
+        {
+            int argb = palette.getRGB(i);
+            int a = argb >>> 24;
+            reds[i] = (byte) premultiply((argb >> 16) & 0xff, alpha ? a : 255);
+            greens[i] = (byte) premultiply((argb >> 8) & 0xff, alpha ? a : 255);
+            blues[i] = (byte) premultiply(argb & 0xff, alpha ? a : 255);
+            alphas[i] = (byte) a;
+        }
+
+        int bytesPerPixel = alpha ? 4 : 3;
+        ByteBuffer buffer = ByteBuffer.allocateDirect(width * height * bytesPerPixel);
+        Raster raster = image.getRaster();
+        int[] row = new int[width];
+        byte[] pixels = raster.getDataBuffer() instanceof DataBufferByte bytes
+            && raster.getSampleModel() instanceof PixelInterleavedSampleModel sampleModel
+            && sampleModel.getPixelStride() == 1 && sampleModel.getScanlineStride() == width
+            && raster.getSampleModelTranslateX() == 0 && raster.getSampleModelTranslateY() == 0
+            && bytes.getNumBanks() == 1 && bytes.getOffset() == 0 ? bytes.getData() : null;
+        for (int y = 0; y < height; y++)
+        {
+            if (pixels == null)
+            {
+                raster.getSamples(0, y, width, 1, 0, row);
+            }
+            for (int x = 0; x < width; x++)
+            {
+                int index = pixels != null ? pixels[y * width + x] & 0xff : row[x] & 0xff;
+                buffer.put(reds[index]).put(greens[index]).put(blues[index]);
+                if (alpha)
+                {
+                    buffer.put(alphas[index]);
+                }
+            }
+        }
+        buffer.flip();
+
+        int format = alpha ? GL.GL_RGBA : GL.GL_RGB;
+        // Image rows run top to bottom; OpenGL's run bottom to top, as with JOGL's own conversion.
+        return new TextureData(glp, format, width, height, 0, format, GL.GL_UNSIGNED_BYTE, useMipMaps, false, true,
+            buffer, null);
+    }
+
+    private static int premultiply(int colour, int alpha)
+    {
+        return alpha == 255 ? colour : (colour * alpha + 127) / 255;
     }
 }
